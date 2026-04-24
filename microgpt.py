@@ -47,6 +47,9 @@ class Value:
     def __pow__(self, other): return Value(self.data**other, (self,), (other * self.data**(other-1),))
     def log(self): return Value(math.log(self.data), (self,), (1/self.data,))
     def exp(self): return Value(math.exp(self.data), (self,), (math.exp(self.data),))
+    def tanh(self):
+        t = math.tanh(self.data)
+        return Value(t, (self,), (1 - t * t,))
     def relu(self): return Value(max(0, self.data), (self,), (float(self.data > 0),))
     def __neg__(self): return self * -1
     def __radd__(self, other): return self + other
@@ -77,6 +80,9 @@ n_embd = 16     # width of the network (embedding dimension)
 block_size = 16 # maximum context length of the attention window (note: the longest name is 15 characters)
 n_head = 4      # number of attention heads
 head_dim = n_embd // n_head # derived dimension of each head
+n_expert = 2    # number of experts in the Mixture-of-Experts MLP block
+lora_rank = 2   # LoRA rank: the size of the small trainable adapter bottleneck
+lora_alpha = 4  # LoRA strength; effective scale is alpha / rank
 matrix = lambda nout, nin, std=0.08: [[Value(random.gauss(0, std)) for _ in range(nin)] for _ in range(nout)]
 state_dict = {'wte': matrix(vocab_size, n_embd), 'wpe': matrix(block_size, n_embd), 'lm_head': matrix(vocab_size, n_embd)}
 for i in range(n_layer):
@@ -84,8 +90,14 @@ for i in range(n_layer):
     state_dict[f'layer{i}.attn_wk'] = matrix(n_embd, n_embd)
     state_dict[f'layer{i}.attn_wv'] = matrix(n_embd, n_embd)
     state_dict[f'layer{i}.attn_wo'] = matrix(n_embd, n_embd)
-    state_dict[f'layer{i}.mlp_fc1'] = matrix(4 * n_embd, n_embd)
-    state_dict[f'layer{i}.mlp_fc2'] = matrix(n_embd, 4 * n_embd)
+    state_dict[f'layer{i}.attn_wq_lora_a'] = matrix(lora_rank, n_embd)
+    state_dict[f'layer{i}.attn_wq_lora_b'] = matrix(n_embd, lora_rank, std=0.0)
+    state_dict[f'layer{i}.attn_wv_lora_a'] = matrix(lora_rank, n_embd)
+    state_dict[f'layer{i}.attn_wv_lora_b'] = matrix(n_embd, lora_rank, std=0.0)
+    state_dict[f'layer{i}.moe_router'] = matrix(n_expert, n_embd)
+    for ei in range(n_expert):
+        state_dict[f'layer{i}.moe_expert{ei}_fc1'] = matrix(4 * n_embd, n_embd)
+        state_dict[f'layer{i}.moe_expert{ei}_fc2'] = matrix(n_embd, 4 * n_embd)
 params = [p for mat in state_dict.values() for row in mat for p in row] # flatten params into a single list[Value]
 print(f"num params: {len(params)}")
 
@@ -93,6 +105,13 @@ print(f"num params: {len(params)}")
 # Follow GPT-2, blessed among the GPTs, with minor differences: layernorm -> rmsnorm, no biases, GeLU -> ReLU
 def linear(x, w):
     return [sum(wi * xi for wi, xi in zip(wo, x)) for wo in w]
+
+def linear_lora(x, w, lora_a, lora_b):
+    base = linear(x, w)
+    adapter_hidden = linear(x, lora_a)
+    adapter_out = linear(adapter_hidden, lora_b)
+    scale = lora_alpha / lora_rank
+    return [b + scale * a for b, a in zip(base, adapter_out)]
 
 def softmax(logits):
     max_val = max(val.data for val in logits)
@@ -105,6 +124,32 @@ def rmsnorm(x):
     scale = (ms + 1e-5) ** -0.5
     return [xi * scale for xi in x]
 
+def gelu(x):
+    c = (2 / math.pi) ** 0.5
+    return 0.5 * x * (1 + (c * (x + 0.044715 * x ** 3)).tanh())
+
+def apply_rope(x, pos_id):
+    out = []
+    for h in range(n_head):
+        hs = h * head_dim
+        for j in range(0, head_dim, 2):
+            theta = 10000 ** (-j / head_dim)
+            angle = pos_id * theta
+            cos, sin = math.cos(angle), math.sin(angle)
+            x0, x1 = x[hs + j], x[hs + j + 1]
+            out.extend([x0 * cos - x1 * sin, x0 * sin + x1 * cos])
+    return out
+
+def moe(x, li):
+    router_logits = linear(x, state_dict[f'layer{li}.moe_router'])
+    router_weights = softmax(router_logits)
+    expert_outputs = []
+    for ei in range(n_expert):
+        hidden = linear(x, state_dict[f'layer{li}.moe_expert{ei}_fc1'])
+        hidden = [gelu(xi) for xi in hidden]
+        expert_outputs.append(linear(hidden, state_dict[f'layer{li}.moe_expert{ei}_fc2']))
+    return [sum(router_weights[ei] * expert_outputs[ei][j] for ei in range(n_expert)) for j in range(n_embd)]
+
 def gpt(token_id, pos_id, keys, values):
     tok_emb = state_dict['wte'][token_id] # token embedding
     pos_emb = state_dict['wpe'][pos_id] # position embedding
@@ -115,9 +160,11 @@ def gpt(token_id, pos_id, keys, values):
         # 1) Multi-head Attention block
         x_residual = x
         x = rmsnorm(x)
-        q = linear(x, state_dict[f'layer{li}.attn_wq'])
+        q = linear_lora(x, state_dict[f'layer{li}.attn_wq'], state_dict[f'layer{li}.attn_wq_lora_a'], state_dict[f'layer{li}.attn_wq_lora_b'])
         k = linear(x, state_dict[f'layer{li}.attn_wk'])
-        v = linear(x, state_dict[f'layer{li}.attn_wv'])
+        v = linear_lora(x, state_dict[f'layer{li}.attn_wv'], state_dict[f'layer{li}.attn_wv_lora_a'], state_dict[f'layer{li}.attn_wv_lora_b'])
+        q = apply_rope(q, pos_id)
+        k = apply_rope(k, pos_id)
         keys[li].append(k)
         values[li].append(v)
         x_attn = []
@@ -135,9 +182,7 @@ def gpt(token_id, pos_id, keys, values):
         # 2) MLP block
         x_residual = x
         x = rmsnorm(x)
-        x = linear(x, state_dict[f'layer{li}.mlp_fc1'])
-        x = [xi.relu() for xi in x]
-        x = linear(x, state_dict[f'layer{li}.mlp_fc2'])
+        x = moe(x, li)
         x = [a + b for a, b in zip(x, x_residual)]
 
     logits = linear(x, state_dict['lm_head'])
@@ -149,7 +194,7 @@ m = [0.0] * len(params) # first moment buffer
 v = [0.0] * len(params) # second moment buffer
 
 # Repeat in sequence
-num_steps = 1000 # number of training steps
+num_steps = int(os.environ.get('MICROGPT_STEPS', 1000)) # number of training steps
 for step in range(num_steps):
 
     # Take single document, tokenize it, surround it with BOS special token on both sides
